@@ -8,13 +8,26 @@ source "$(dirname "$(readlink -f "$0")")/ntfy.sh"
 
 smartctl=/usr/sbin/smartctl
 all_passed=true;
+notify_failed=false;
+checked=0;
 
-for d in $(lsblk -dn -o NAME | grep -vE '^(loop|loop[0-9]+|zram[0-9]+)$'); do
-  status=$($smartctl --health /dev/$d | awk '/SMART overall-health/ {print $6}');
-  if [[ "$status" != "PASSED" ]]; then
+if ! disks=$(lsblk -dn -o NAME,TYPE); then
+  ntfy_critical homelab "$HOSTNAME: Could not list drives.";
+  exit 1
+fi
+
+for d in $(awk '$2 == "disk" {print $1}' <<< "$disks" | grep -vE '^(loop|loop[0-9]+|zram[0-9]+)$'); do
+  checked=$((checked + 1));
+  # ATA and NVMe: "SMART overall-health self-assessment test result: PASSED", SAS: "SMART Health Status: OK"
+  status=$($smartctl --health /dev/$d | awk '/SMART (overall-health|Health Status)/ {sub(/^[^:]*: */, ""); print}');
+  if [[ -z "$status" ]]; then
     all_passed=false;
-    ntfy_critical homelab "$HOSTNAME $d: $status";
-    exit 1
+    ntfy_warning homelab "$HOSTNAME $d: SMART health is unavailable" || notify_failed=true;
+    continue
+  elif [[ "$status" != "PASSED" && "$status" != "OK" ]]; then
+    all_passed=false;
+    ntfy_critical homelab "$HOSTNAME $d: $status" || notify_failed=true;
+    continue
   fi
 
   if [[ $d == nvme* ]]; then
@@ -35,12 +48,20 @@ for d in $(lsblk -dn -o NAME | grep -vE '^(loop|loop[0-9]+|zram[0-9]+)$'); do
     ou=${ou:-0};
     if [[ $reallocated -gt 0 || $cps -gt 0 || $ou -gt 0 ]]; then
       all_passed=false;
-      ntfy_warning homelab "$HOSTNAME $d: $status (Temp: ${tempC}C, POH: $poh, Reallocated: $reallocated CPS: $cps, OU: $ou)"
-      exit 1
+      ntfy_warning homelab "$HOSTNAME $d: $status (Temp: ${tempC}C, POH: $poh, Reallocated: $reallocated CPS: $cps, OU: $ou)" || notify_failed=true;
     fi;
   fi;
 done;
 
-if [[ "$1" != "--quiet" && $all_passed ]]; then
-  ntfy_trace homelab "$HOSTNAME All drives are healthy.";
+if [[ $checked -eq 0 ]]; then
+  all_passed=false;
+  ntfy_critical homelab "$HOSTNAME: No drives were checked." || notify_failed=true;
+fi
+
+if [[ "$1" != "--quiet" && $all_passed == true ]]; then
+  ntfy_trace homelab "$HOSTNAME All drives are healthy." || notify_failed=true;
+fi
+
+if [[ $all_passed != true || $notify_failed == true ]]; then
+  exit 1
 fi

@@ -4,5 +4,26 @@
 ## Run a single command in a container
 ##
 
-docker exec "$(docker ps --filter 'status=running' --filter "name=$1" -q | head -n 1)" \
-    /bin/sh -c "if [ -f /bin/bash ]; then /bin/bash -c '$2'; else /bin/sh -c '$2'; fi"
+name="$1"
+# Like ssh, join all remaining arguments into one shell command.
+command="${*:2}"
+if [[ -z "$name" || -z "$command" ]]; then
+    echo "Usage: ${0##*/} <container> <command>..." >&2
+    exit 1
+fi
+
+names="$(docker ps --filter 'status=running' --format '{{.Names}}')" || exit
+# Exact name first, otherwise a substring which must be unique.
+container="$(grep -Fx -- "$name" <<< "$names" || grep -F -- "$name" <<< "$names")"
+if [[ -z "$container" ]]; then
+    printf 'No running container matches "%s". Running containers:\n%s\n' "$name" "${names:-(none)}" >&2
+    exit 1
+fi
+if [[ "$container" == *$'\n'* ]]; then
+    printf 'Several running containers match "%s":\n%s\n' "$name" "$container" >&2
+    exit 1
+fi
+
+docker exec "$container" \
+    /bin/sh -c 'if [ -f /bin/bash ]; then exec /bin/bash -c "$1"; else exec /bin/sh -c "$1"; fi' \
+    sh "$command"

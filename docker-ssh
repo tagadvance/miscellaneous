@@ -4,5 +4,22 @@
 ## "SSH" into a docker container using a partial container name.
 ##
 
-docker exec -it "$(docker ps --filter 'status=running' --filter "name=$1" -q | head -n 1)" \
+if [[ -z "$1" ]]; then
+    echo "Usage: ${0##*/} <container>" >&2
+    exit 1
+fi
+
+names="$(docker ps --filter 'status=running' --format '{{.Names}}')" || exit
+# Exact name first, otherwise a substring which must be unique.
+container="$(grep -Fx -- "$1" <<< "$names" || grep -F -- "$1" <<< "$names")"
+if [[ -z "$container" ]]; then
+    printf 'No running container matches "%s". Running containers:\n%s\n' "$1" "${names:-(none)}" >&2
+    exit 1
+fi
+if [[ "$container" == *$'\n'* ]]; then
+    printf 'Several running containers match "%s":\n%s\n' "$1" "$container" >&2
+    exit 1
+fi
+
+docker exec -it "$container" \
     /bin/sh -c 'if [ -f /bin/bash ]; then /bin/bash; else /bin/sh; fi'

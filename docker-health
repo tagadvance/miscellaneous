@@ -4,11 +4,29 @@
 ## Check on the health of a container
 ##
 
+if [[ -z "$1" ]]; then
+    echo "Usage: ${0##*/} <container>" >&2
+    exit 1
+fi
+
+names="$(docker ps --filter 'status=running' --format '{{.Names}}')" || exit
+# Exact name first, otherwise a substring which must be unique.
+container="$(grep -Fx -- "$1" <<< "$names" || grep -F -- "$1" <<< "$names")"
+if [[ -z "$container" ]]; then
+    printf 'No running container matches "%s". Running containers:\n%s\n' "$1" "${names:-(none)}" >&2
+    exit 1
+fi
+if [[ "$container" == *$'\n'* ]]; then
+    printf 'Several running containers match "%s":\n%s\n' "$1" "$container" >&2
+    exit 1
+fi
+
 formatter='jq'
 if ! command -v "$formatter" &> /dev/null; then
     formatter='cat'
 fi
 
-docker inspect --format "{{ json .State.Health }}" \
-    "$(docker ps --filter 'status=running' --filter "name=$1" -q | head -n 1)" \
+# Report a docker failure even though the formatter succeeds.
+set -o pipefail
+docker inspect --format "{{ json .State.Health }}" "$container" \
     | $formatter

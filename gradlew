@@ -24,7 +24,8 @@ find_up() {
 search='gradlew'
 find_up "$search"
 if [[ -f "$gradlew" ]]; then
-  eval "$gradlew" $@
+  exec "$gradlew" "$@"
 else
-  echo "$search not found in current directory or any parent"
+  echo "$search not found in current directory or any parent" >&2
+  exit 1
 fi

@@ -13,7 +13,7 @@ import java.util.stream.IntStream;
 final class IPv6 {
 
         private static final String IP_URL = "http://checkip.amazonaws.com";
-        private static final String FORMAT_6RD = "2602:%02x:%02x%02x:%02x00::1/64";
+        private static final String FORMAT_6RD = "2602:%x:%x:%x::1/64";
 
         public static void main(String[] args) throws IOException {
                 final var ipv4 = getIPv4();
@@ -40,7 +40,8 @@ final class IPv6 {
                                 .toArray();
 
                         if (IntStream.of(octets).allMatch(octet -> octet <= 255)) {
-                                return FORMAT_6RD.formatted(octets[0], octets[1], octets[2], octets[3]);
+                                // no leading zeros, to match the output of other tools
+                                return FORMAT_6RD.formatted(octets[0], octets[1] << 8 | octets[2], octets[3] << 8);
                         }
                 }
 

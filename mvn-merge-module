@@ -1,206 +1,491 @@
 #!/usr/bin/env php
 <?php
 
-if ($argc == 1) {
-    print "Example usage:" . PHP_EOL;
-	$script = basename($argv[0]);
-    print "\t$script path/to/source/module/ path/to/target/module/" . PHP_EOL;
-	print "\t$script path/to/source/module/ path/to/target/module/ --delete" . PHP_EOL;
-	exit;
+// Containers whose children are independent entries, to be added one by one.
+const LISTS = ['dependencies', 'plugins', 'extensions', 'resources', 'testResources', 'filters', 'sources'];
+const MERGED = ['build', 'dependencies'];
+// Sections that describe the source module itself and disappear along with it.
+const IDENTITY = ['modelVersion', 'parent', 'groupId', 'artifactId', 'version', 'packaging', 'name', 'description'];
+
+$paths = [];
+$delete = false;
+foreach (array_slice($argv, 1) as $argument) {
+    if ($argument === '--delete') {
+        $delete = true;
+    } elseif ($argument === '' || $argument[0] === '-') {
+        usage("Invalid argument: '$argument'");
+    } else {
+        $paths[] = $argument;
+    }
+}
+if (count($paths) !== 2) {
+    usage('Expected exactly two modules.');
 }
 
-$moduleFrom = rtrim($argv[1], '/');
-$pomFrom = toPom($moduleFrom);
-$moduleTo = rtrim($argv[2], '/');
-$pomTo = toPom($moduleTo);
-$delete = ($argv[3] ?? false) === '--delete';
-
-if (!file_exists($pomFrom) || !file_exists($pomTo)) {
-    exit('Please supply valid modules!');
+[$moduleFrom, $moduleTo] = array_map('realpath', $paths);
+if ($moduleFrom === false || $moduleTo === false
+    || !is_file("$moduleFrom/pom.xml") || !is_file("$moduleTo/pom.xml")) {
+    fail('Please supply valid modules!');
+}
+if (overlap($moduleFrom, $moduleTo)) {
+    fail('The source and target modules must not be the same or contain one another!');
 }
 
-$from = simplexml_load_file($pomFrom);
-$to = simplexml_load_file($pomTo);
+$pomTo = realpath("$moduleTo/pom.xml");
+$from = loadPom("$moduleFrom/pom.xml");
+$to = loadPom($pomTo);
 
-copyElement('build', $from, $to);
-copyElement('dependencies', $from, $to);
+$hasSrc = is_dir("$moduleFrom/src");
+if ($hasSrc) {
+    $clashes = findClashes("$moduleFrom/src", "$moduleTo/src");
+    if ($clashes) {
+        fail('Nothing was changed, these files differ between the modules:', $clashes);
+    }
+}
 
-$dom = new DOMDocument('1.0');
-$dom->preserveWhiteSpace = false;
-$dom->formatOutput = true;
-$dom->loadXML($to->asXML());
-$formattedXml = str_replace('  ', '    ', $dom->saveXML());
-file_put_contents($pomTo, $formattedXml);
+$conflicts = [];
+foreach (MERGED as $name) {
+    array_push($conflicts, ...copyElement($name, $from, $to));
+}
+if ($conflicts) {
+    warn("Conflicts in pom.xml, kept the target's version of:", $conflicts);
+}
 
-`rsync -a $moduleFrom/src/ $moduleTo/src/`;
+if ($hasSrc && run(['rsync', '-a', '--', "$moduleFrom/src/", "$moduleTo/src/"]) !== 0) {
+    fail('rsync failed, pom.xml was not changed and nothing was deleted!');
+}
+
+writePom($to, $pomTo);
 
 if ($delete) {
-    `rm -rf $moduleFrom`;
+    $lost = array_merge($conflicts, findUnmergedSections($from, $to), findExtraFiles($moduleFrom));
+    if ($lost) {
+        fail("Merged, but '$moduleFrom' was not deleted because these would be lost:", $lost);
+    }
 
-	$moduleName = basename($moduleFrom);
-	$projectDir = getMavenRootDir($pomTo);
+    if (run(['rm', '-rf', '--', $moduleFrom]) !== 0) {
+        fail("Merged, but could not completely delete '$moduleFrom'!");
+    }
 
-	$remnants = `grep -R '$moduleName' $projectDir/ | grep 'pom.xml:'`;
-	if ($remnants) {
+    $moduleName = basename($moduleFrom);
+    $projectDir = getMavenRootDir($pomTo);
+
+    $status = run(['grep', '-RF', '--include=pom.xml', '-e', $moduleName, '--', $projectDir], $remnants);
+    if ($remnants) {
         print "The following files contain refs to '$moduleName'..." . PHP_EOL;
         print $remnants . PHP_EOL;
-	}
+    }
+    if ($status > 1) {
+        fail("Merged and deleted, but the search for refs to '$moduleName' was incomplete!");
+    }
 }
 
-function toPom(string $path): string
+function warn(string $message, array $items = []): void
 {
-    $cwd = getcwd();
-
-    return "$cwd/$path/pom.xml";
+    fwrite(STDERR, $message . PHP_EOL);
+    foreach ($items as $item) {
+        fwrite(STDERR, "    $item" . PHP_EOL);
+    }
 }
 
-function getMavenRootDir(string $path): string {
+function fail(string $message, array $items = []): never
+{
+    warn($message, $items);
+    exit(1);
+}
+
+function usage(string $message): never
+{
+    $script = basename($_SERVER['argv'][0]);
+    fail($message . PHP_EOL . 'Example usage:', [
+        "$script path/to/source/module/ path/to/target/module/",
+        "$script path/to/source/module/ path/to/target/module/ --delete",
+    ]);
+}
+
+/**
+ * Runs a command without a shell, so that no argument needs quoting.
+ */
+function run(array $command, ?string &$output = null): int
+{
+    $process = proc_open($command, [1 => ['pipe', 'w']], $pipes);
+    if ($process === false) {
+        return 127;
+    }
+    $output = stream_get_contents($pipes[1]);
+    fclose($pipes[1]);
+
+    return proc_close($process);
+}
+
+/**
+ * Tells whether the modules, or anything their pom.xml or src link to, are the same or nested.
+ */
+function overlap(string $moduleA, string $moduleB): bool
+{
+    $resolve = fn(string $module) => array_filter(array_map('realpath', [$module, "$module/pom.xml", "$module/src"]));
+    foreach ($resolve($moduleA) as $a) {
+        foreach ($resolve($moduleB) as $b) {
+            $a = rtrim($a, '/') . '/';
+            $b = rtrim($b, '/') . '/';
+            if (str_starts_with($a, $b) || str_starts_with($b, $a)) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+function getMavenRootDir(string $path): string
+{
     do {
         $previousPath = $path;
         $path = dirname($path);
-    } while (file_exists("$path/pom.xml"));
+    } while ($path !== $previousPath && file_exists("$path/pom.xml"));
 
     return $previousPath;
 }
 
-function copyElement(string $name, SimpleXMLElement $from, SimpleXMLElement $to): void
+/**
+ * Lists the files which exist in both directories, but aren't the same.
+ */
+function findClashes(string $from, string $to): array
 {
-    if ($from->$name) {
-        if ($to->$name) {
-            mergeInto($from->$name, $to->$name);
-        } else {
-            copyElementInto($from->$name, $to);
+    $clashes = [];
+    $files = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($from, FilesystemIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::SELF_FIRST
+    );
+    foreach ($files as $file) {
+        $pathFrom = $file->getPathname();
+        $pathTo = $to . substr($pathFrom, strlen($from));
+        if (!file_exists($pathTo) && !is_link($pathTo)) {
+            continue;
+        }
+
+        $type = filetype($pathFrom);
+        $same = $type === filetype($pathTo) && match ($type) {
+            'dir' => true,
+            'link' => readlink($pathFrom) === readlink($pathTo),
+            'file' => filesize($pathFrom) === filesize($pathTo)
+                && ($hash = sha1_file($pathFrom)) !== false
+                && $hash === sha1_file($pathTo),
+            default => false,
+        };
+        if (!$same) {
+            $clashes[] = $pathTo;
         }
     }
+
+    return $clashes;
 }
 
-function mergeInto(SimpleXMLElement $from, SimpleXMLElement $to): void
+/**
+ * Lists what a merge leaves behind in the module directory.
+ */
+function findExtraFiles(string $module): array
 {
-    $attributesTo = $to->attributes();
-    foreach ($from->attributes() as $key => $value) {
-        unset($attributesTo[$key]);
-        $to->addAttribute($key, $value);
+    $entries = scandir($module);
+    if ($entries === false) {
+        fail("Merged, but could not list '$module', so it was not deleted!");
+    }
+    $handled = ['.', '..', 'pom.xml', 'target'];
+    if (is_dir("$module/src")) {
+        $handled[] = 'src';
     }
 
-    if ($from->hasChildren()) {
-        $children = $from->children();
-        $childrenByNameFrom = childrenByName($from);
-        if (count($children) === count($childrenByNameFrom)) {
-            // each element is distinct
-            $childrenByNameTo = childrenByName($to);
-            foreach ($childrenByNameFrom as $nameFrom => $valueFrom) {
-                if (isset($childrenByNameTo[$nameFrom])) {
-                    mergeInto($valueFrom, $childrenByNameTo[$nameFrom]);
-                } else {
-                    copyElementInto($valueFrom, $to);
-                }
-            }
-        } else {
-            // we're likely dealing with a list
-            $childrenByHashFrom = childrenByHash($from);
-            $childrenByHashTo = childrenByHash($to);
-            $toAdd = array_diff_key($childrenByHashFrom, $childrenByHashTo);
-            /**
-             * @var SimpleXMLElement $element
-             */
-            foreach ($toAdd as $element) {
-                $child = $to->addChild($element->getName());
-                foreach ($element as $key => $value) {
-                    $child->addChild($key, $value);
-                }
-            }
+    return array_map(fn(string $entry) => "$module/$entry", array_values(array_diff($entries, $handled)));
+}
+
+/**
+ * Lists the parts of the source pom which are neither merged nor present in the target.
+ */
+function findUnmergedSections(DOMElement $from, DOMElement $to): array
+{
+    $unmerged = [];
+    foreach (childElements($from) as $section) {
+        $name = $section->localName;
+        if (in_array($name, [...MERGED, ...IDENTITY], true)) {
+            continue;
         }
-    }
-}
 
-function childrenByName(SimpleXMLElement $e): array
-{
-    $children = $e->children();
-    $children = iterator_to_array($children, false);
-    return array_reduce(
-        $children,
-        function (array $carry, SimpleXMLElement $child) {
-            $carry[$child->getName()] = $child;
+        $sectionTo = childByName($name, $to);
+        if ($sectionTo && serializeElement($section) === serializeElement($sectionTo)) {
+            continue;
+        }
 
-            return $carry;
-        },
-        []
-    );
-}
-
-function childrenByHash(SimpleXMLElement $e): array
-{
-    $children = $e->children();
-    $children = iterator_to_array($children, false);
-    return array_reduce(
-        $children,
-        function (array $carry, SimpleXMLElement $child) {
-            $key = hashElement($child);
-            $carry[$key] = $child;
-
-            return $carry;
-        },
-        []
-    );
-}
-
-function hashElement(SimpleXMLElement $e): string
-{
-    $s = serializeElement($e);
-
-    return sha1($s);
-}
-
-function serializeElement(SimpleXMLElement $e): string
-{
-    $builder = $e->getName();
-
-    $builder .= '(';
-    $attributes = $e->attributes();
-    foreach ($attributes as $key => $value) {
-        $builder .= sprintf('"%s"="%s"', $key, $value) . ',';
-    }
-    $builder .= ')';
-
-    $text = trim($e->__toString());
-    if (!empty($text)) {
-        $builder .= sprintf('"%s"', $text);
-    }
-
-    $builder .= '[';
-    foreach ($e as $key => $value) {
-        $builder .= sprintf('"%s"="%s"', $key, $value) . ',';
-    }
-    $builder .= ']';
-
-    if ($e->hasChildren()) {
-        $builder .= '{';
-        $children = $e->getChildren();
+        $existing = $sectionTo ? array_map('serializeElement', childElements($sectionTo)) : [];
+        $children = childElements($section);
         foreach ($children as $child) {
-            $builder .= ihash($child) . ',';
+            if (!in_array(serializeElement($child), $existing, true)) {
+                $unmerged[] = "pom.xml: $name/$child->localName";
+            }
         }
-        $builder .= '}';
+        if (!$children) {
+            $unmerged[] = "pom.xml: $name";
+        }
     }
 
-    return $builder;
+    return $unmerged;
 }
 
-function copyElementInto(SimpleXMLElement $from, SimpleXMLElement $to): void
+function loadPom(string $path): DOMElement
 {
-    foreach ($from as $name => $value) {
-        if ($value instanceof SimpleXMLElement) {
-            $text = trim($value->__toString());
-            if (!empty($text)) {
-                $to->addChild($name, $text);
+    $xml = file_get_contents($path);
+    $dom = new DOMDocument('1.0');
+    $dom->preserveWhiteSpace = false;
+    // loadXML() instead of load(), which would treat the path as a URI
+    if (!$xml || !$dom->loadXML($xml) || $dom->documentElement->localName !== 'project') {
+        fail("'$path' is not a valid pom!");
+    }
+    if ($dom->doctype) {
+        fail("'$path' has a DOCTYPE, which is not supported!");
+    }
 
-                continue;
+    return $dom->documentElement;
+}
+
+function writePom(DOMElement $project, string $path): void
+{
+    $dom = $project->ownerDocument;
+    $dom->formatOutput = true;
+    // double the indentation, but leave comments, CDATA and multi-line values alone
+    $formattedXml = preg_replace_callback(
+        '/(?:<!--.*?-->|<!\[CDATA\[.*?]]>)(*SKIP)(*FAIL)|(?<=>)\n\K +(?=<)/s',
+        fn(array $match) => $match[0] . $match[0],
+        $dom->saveXML()
+    );
+
+    // tempnam() falls back to another directory if this one isn't writable
+    $temp = tempnam(dirname($path), '.pom');
+    $written = $formattedXml !== null
+        && $temp !== false
+        && dirname($temp) === dirname($path)
+        && file_put_contents($temp, $formattedXml) === strlen($formattedXml)
+        && chmod($temp, fileperms($path) & 07777)
+        && rename($temp, $path);
+    if (!$written) {
+        if ($temp !== false) {
+            unlink($temp);
+        }
+        fail("Could not write '$path', nothing was deleted!");
+    }
+}
+
+/**
+ * @return string[] the conflicts
+ */
+function copyElement(string $name, DOMElement $from, DOMElement $to): array
+{
+    $childFrom = childByName($name, $from);
+    $childTo = childByName($name, $to);
+    if ($childFrom && $childTo) {
+        return mergeInto($childFrom, $childTo, $name);
+    }
+    if ($childFrom) {
+        copyNodeInto($childFrom, $to);
+    }
+
+    return [];
+}
+
+/**
+ * Adds what is missing in the target and never changes what is already there.
+ *
+ * @return string[] the conflicts
+ */
+function mergeInto(DOMElement $from, DOMElement $to, string $path): array
+{
+    if (serializeElement($from) === serializeElement($to)) {
+        return [];
+    }
+
+    $isList = in_array($from->localName, LISTS, true);
+    if (!$isList && !(isMap($from) && isMap($to))) {
+        return ["pom.xml: $path"];
+    }
+
+    $conflicts = [];
+    foreach ($from->attributes as $attribute) {
+        if (!$to->hasAttribute($attribute->nodeName)) {
+            $to->setAttributeNodeNS($to->ownerDocument->importNode($attribute, true));
+        } elseif ($to->getAttribute($attribute->nodeName) !== $attribute->value) {
+            $conflicts[] = "pom.xml: $path@$attribute->nodeName";
+        }
+    }
+
+    $commentsTo = [];
+    foreach (iterator_to_array($to->childNodes) as $node) {
+        if ($node instanceof DOMComment) {
+            $commentsTo[] = $node->nodeValue;
+        } elseif ($node instanceof DOMText && trim($node->nodeValue) === '') {
+            // would disable the formatting
+            $to->removeChild($node);
+        }
+    }
+
+    $existing = array_map('serializeElement', childElements($to));
+    $existingKeys = array_filter(array_map('entryKey', childElements($to)));
+
+    // comments belong to the element that follows them
+    $comments = [];
+    foreach ($from->childNodes as $child) {
+        if ($child instanceof DOMComment && !in_array($child->nodeValue, $commentsTo, true)) {
+            $comments[] = $child;
+        }
+        if (!$child instanceof DOMElement) {
+            continue;
+        }
+
+        if ($isList) {
+            $serialized = serializeElement($child);
+            $isNew = !in_array($serialized, $existing, true);
+            $key = entryKey($child);
+            if ($isNew && $key !== null && in_array($key, $existingKeys, true)) {
+                $conflicts[] = "pom.xml: $path: $key";
+                $isNew = false;
+            }
+            $existing[] = $serialized;
+        } else {
+            $childTo = childByName($child->localName, $to);
+            $isNew = $childTo === null;
+            if ($childTo) {
+                array_push($conflicts, ...mergeInto($child, $childTo, "$path/$child->localName"));
             }
         }
 
-        $childTo = $to->addChild($name);
-        foreach ($from->attributes() as $aName => $aValue) {
-            $childTo->addAttribute($aName, $aValue);
+        if ($isNew) {
+            foreach ([...$comments, $child] as $node) {
+                copyNodeInto($node, $to);
+            }
         }
-        copyElementInto($value, $childTo);
+        $comments = [];
+    }
+    foreach ($comments as $comment) {
+        copyNodeInto($comment, $to);
+    }
+
+    return $conflicts;
+}
+
+/**
+ * @return DOMElement[]
+ */
+function childElements(DOMElement $e): array
+{
+    return array_values(array_filter(
+        iterator_to_array($e->childNodes),
+        fn(DOMNode $child) => $child instanceof DOMElement
+    ));
+}
+
+function childByName(string $name, DOMElement $e): ?DOMElement
+{
+    return array_find(childElements($e), fn(DOMElement $child) => $child->localName === $name);
+}
+
+function childText(string $name, DOMElement $e): ?string
+{
+    $child = childByName($name, $e);
+
+    return $child ? trim($child->textContent) : null;
+}
+
+function hasDistinctChildren(DOMElement $e): bool
+{
+    $names = array_map(fn(DOMElement $child) => $child->localName, childElements($e));
+
+    return $names === array_unique($names);
+}
+
+/**
+ * Tells whether an element has no text and at most one child of each name.
+ */
+function isMap(DOMElement $e): bool
+{
+    return hasDistinctChildren($e)
+        && !array_any(
+            iterator_to_array($e->childNodes),
+            fn(DOMNode $child) => $child instanceof DOMText && trim($child->nodeValue) !== ''
+        );
+}
+
+/**
+ * Names what a list entry is about. Different entries with the same key are in conflict.
+ */
+function entryKey(DOMElement $e): ?string
+{
+    $directory = childText('directory', $e);
+    if ($directory !== null) {
+        return implode(':', array_filter([$directory, childText('targetPath', $e)], 'is_string'));
+    }
+
+    $artifactId = childText('artifactId', $e);
+    if ($artifactId === null) {
+        return null;
+    }
+
+    $key = [childText('groupId', $e) ?? ($e->localName === 'plugin' ? 'org.apache.maven.plugins' : ''), $artifactId];
+    if ($e->localName === 'dependency') {
+        $key[] = childText('type', $e) ?? 'jar';
+        $key[] = childText('classifier', $e) ?? '';
+    }
+
+    return rtrim(implode(':', $key), ':');
+}
+
+/**
+ * Creates a string which is the same for equivalent elements. Comments are ignored, and so is the order of
+ * uniquely named children and exclusions. Whitespace and order do matter inside a plugin's configuration.
+ */
+function serializeElement(DOMElement $e, bool $exact = false): string
+{
+    $exact = $exact || $e->localName === 'configuration';
+
+    $attributes = [];
+    foreach ($e->attributes as $attribute) {
+        $attributes[$attribute->nodeName] = $attribute->value;
+    }
+    ksort($attributes);
+
+    $children = [];
+    foreach ($e->childNodes as $child) {
+        if ($child instanceof DOMElement) {
+            $children[] = serializeElement($child, $exact);
+        } elseif ($child instanceof DOMText) {
+            $text = $exact ? $child->nodeValue : trim($child->nodeValue);
+            if ($text !== '') {
+                $children[] = $text;
+            }
+        }
+    }
+    if (!$exact && ($e->localName === 'exclusions' || hasDistinctChildren($e))) {
+        sort($children);
+    }
+
+    return serialize([$e->localName, $attributes, $children]);
+}
+
+function copyNodeInto(DOMNode $from, DOMElement $to): void
+{
+    $document = $to->ownerDocument;
+    $namespaceFrom = $from->ownerDocument->documentElement->namespaceURI;
+    if (!$from instanceof DOMElement
+        || $from->namespaceURI === $to->namespaceURI
+        || $from->namespaceURI !== $namespaceFrom) {
+        $to->appendChild($document->importNode($from, true));
+
+        return;
+    }
+
+    // only one of the poms declares the Maven namespace, so adopt the target's
+    $name = $to->prefix ? "$to->prefix:$from->localName" : $from->localName;
+    $child = $to->appendChild($document->createElementNS($to->namespaceURI, $name));
+    foreach ($from->attributes as $attribute) {
+        $child->setAttributeNodeNS($document->importNode($attribute, true));
+    }
+    foreach ($from->childNodes as $node) {
+        copyNodeInto($node, $child);
     }
 }

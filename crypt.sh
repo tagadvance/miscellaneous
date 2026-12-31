@@ -15,8 +15,26 @@ encryptin() {
     /usr/bin/nice /usr/bin/gpg -z 0 --batch --yes --passphrase "$CRYPT_PASSPHRASE" --symmetric
 }
 
-# Decrypt a file specified by the first argument.
+# Decrypt a file specified by the first argument, whose name must end in .enc.
+# The output is written beside it, without the .enc. An existing file is never overwritten.
 decrypt() {
-    out=$(basename "$1" '.enc')
-    /usr/bin/gpg --batch --yes --output "$out" --passphrase "$CRYPT_PASSPHRASE" --decrypt "$1"
+    local out=${1%.enc}
+    if [[ "$1" != *[!/].enc ]]; then
+        echo "Not an .enc file: $1" >&2
+        return 1
+    fi
+    if [[ -e "$out" || -L "$out" ]]; then
+        echo "Output file already exists: $out" >&2
+        return 1
+    fi
+
+    # The subshell keeps the option and traps away from the caller.
+    (
+        set -o noclobber # fail if the file was created since the check
+        : > "$out" || return 1
+        trap 'rm -f -- "$out"' EXIT
+        trap 'exit 1' HUP INT TERM
+        /usr/bin/gpg --batch --passphrase "$CRYPT_PASSPHRASE" --decrypt -- "$1" >| "$out" || return
+        trap - EXIT
+    )
 }

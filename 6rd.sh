@@ -13,7 +13,7 @@ import java.util.stream.IntStream;
 final class IPv6 {
 
         private static final String IP_URL = "http://checkip.amazonaws.com";
-        private static final String FORMAT_6RD = "2602:%02x:%02x%02x:%02x::1/64";
+        private static final String FORMAT_6RD = "2602:%02x:%02x%02x:%02x00::1/64";
 
         public static void main(String[] args) throws IOException {
                 final var ipv4 = getIPv4();
@@ -39,7 +39,9 @@ final class IPv6 {
                                 .mapToInt(Integer::parseUnsignedInt)
                                 .toArray();
 
-                        return FORMAT_6RD.formatted(octets[0], octets[1], octets[2], octets[3]);
+                        if (IntStream.of(octets).allMatch(octet -> octet <= 255)) {
+                                return FORMAT_6RD.formatted(octets[0], octets[1], octets[2], octets[3]);
+                        }
                 }
 
                 throw new IllegalArgumentException("Invalid IPv4 format: " + ip);

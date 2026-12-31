@@ -33,8 +33,9 @@ decrypt() {
         set -o noclobber # fail if the file was created since the check
         : > "$out" || return 1
         trap 'rm -f -- "$out"' EXIT
-        trap 'exit 1' HUP INT TERM
-        /usr/bin/gpg --batch --passphrase "$CRYPT_PASSPHRASE" --decrypt -- "$1" >| "$out" || return
+        trap 'exit 1' HUP TERM # not INT, so that Ctrl-C also stops the calling script
+        # --output, because gpg does not notice when the end of its stdout could not be written
+        /usr/bin/gpg --batch --yes --output "$out" --passphrase "$CRYPT_PASSPHRASE" --decrypt -- "$1" || return
         trap - EXIT
     )
 }
